@@ -73,6 +73,10 @@ The [optional research skill](.agents/skills/rea-youtube/SKILL.md) uses Python 3
 For metrics alone, run `python3 .agents/skills/rea-youtube/research.py '@YouTube' --limit 30 --fill 5`.
 Reports and snapshots stay in `youtube-research/`. Run again to measure changes.
 
+For scene analysis, ask `$rea-youtube Analyze this video scene by scene` with a local video or YouTube video URL.
+The [optional scene workflow](.agents/skills/rea-youtube/SKILL.md#scene-by-scene-reverse-engineering) adds a local shot viewer, camera motion estimates, editing metrics and audio evidence for animation, voiceover and sound design review.
+It requires FFmpeg, ffprobe and the Python packages in `requirements-scenes.txt`.
+
 ## Quick start
 
 **[Get started at rea.tools](https://rea.tools/get-started/)** for step-by-step
