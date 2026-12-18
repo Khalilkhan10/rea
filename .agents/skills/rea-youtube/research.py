@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from statistics import median
@@ -52,7 +53,7 @@ def inventory(data, tab):
                    url="https://www.youtube.com/watch?v=" + vid,
                    thumbnail="https://i.ytimg.com/vi/" + vid + "/hqdefault.jpg",
                    views=item.get("view_count"), seconds=item.get("duration"),
-                   published=item.get("timestamp"), source="yt-dlp (approximate)")
+                   published=None, date_source=None, upload_date=None, source="yt-dlp (approximate)")
 
 
 def enrich(rows, key):
@@ -64,11 +65,64 @@ def enrich(rows, key):
         with urlopen(req, timeout=20) as response:
             items = json.load(response)["items"]
         for item in items:
-            stats = item["statistics"]
-            if "viewCount" in stats:
+            row = batch.get(item.get("id"))
+            if row is None:
+                continue
+            count = item.get("statistics", {}).get("viewCount")
+            if count is not None:
+                row.update(views=int(count), source="YouTube Data API v3")
+            try:
                 stamp = datetime.fromisoformat(item["snippet"]["publishedAt"].replace("Z", "+00:00"))
-                batch[item["id"]].update(views=int(stats["viewCount"]), published=stamp.timestamp(),
-                                         source="YouTube Data API v3")
+                if stamp.tzinfo is not None:
+                    set_time(row, stamp.timestamp(), "YouTube Data API v3")
+            except (KeyError, AttributeError, ValueError, OverflowError):
+                continue
+
+
+def set_time(row, stamp, source):
+    if type(stamp) not in (float, int) or not 0 < stamp < 253402300800:
+        return
+    day = datetime.fromtimestamp(stamp, timezone.utc).date().isoformat()
+    row.update(published=stamp, upload_date=day, date_source=source)
+
+
+def watch_page(row):
+    try:
+        info = extract(row["url"], "--skip-download", "--no-playlist",
+                       "--ignore-no-formats-error", "--extractor-args",
+                       "youtube:player_skip=js,configs;skip=hls,dash")
+    except (ValueError, OSError, subprocess.TimeoutExpired):
+        return
+    if info.get("id") != row["id"]:
+        return
+    if row["published"] is None:
+        set_time(row, info.get("timestamp"), "yt-dlp video page")
+        if row["published"] is None and info.get("upload_date"):
+            # A calendar date alone cannot establish elapsed age at a band boundary.
+            try:
+                day = datetime.strptime(info["upload_date"], "%Y%m%d").date()
+                row.update(upload_date=day.isoformat(), date_source="yt-dlp date only")
+            except (TypeError, ValueError):
+                pass
+    if info.get("view_count") is not None and row["source"] != "YouTube Data API v3":
+        row.update(views=info["view_count"], source="yt-dlp video page")
+    if info.get("duration") is not None:
+        row["seconds"] = info["duration"]
+
+
+def resolve_dates(rows, fill, warnings):
+    # Flat listings can round many different publish times to the same instant.
+    pending = [r for r in rows if r["published"] is None or r["views"] is None]
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        list(pool.map(watch_page, pending))
+        missing = [r for r in rows if r["views"] is None]
+        list(pool.map(watch_page, missing[:fill]))
+    incomplete = sum(r["published"] is None for r in rows)
+    if incomplete:
+        warnings.append(f"{incomplete} uploads lack precise timestamps. Excluded from cadence "
+                        "and age matching. Retry or use --api.")
+    if any(r["views"] is None for r in rows):
+        warnings.append("Partial view counts. Retry with --fill N or --api.")
 
 
 def band(row, now):
@@ -102,7 +156,7 @@ def summary(rows):
     dates = sorted(r["published"] for r in rows if r["published"] is not None)
     hits = [r for r in rows if (r["ratio"] or 0) >= 3]
     terms = Counter(t for r in hits for t in set(re.findall(r"\w{4,}", r["title"].lower())))
-    return dict(sample=len(rows), measured=sum(r["views"] is not None for r in rows),
+    return dict(sample=len(rows), timed=len(dates), measured=sum(r["views"] is not None for r in rows),
                 scored=sum(r["ratio"] is not None for r in rows), outliers=len(hits),
                 median_gap_days=round(median(b-a for a, b in zip(dates, dates[1:])) / 86400, 2)
                 if len(dates) > 1 else None,
@@ -138,13 +192,13 @@ def report(data):
     lines = ["# " + data["channel"], data["url"], "",
              "3× = three times the median of at least four other uploads on the same tab.",
              "Mixed ages indicate a weaker comparison. Missing metrics appear as —.",
-             "Views and upload dates from yt-dlp may be rounded. Growth is a snapshot delta.",
+             "Dates are UTC. Cadence and age matching use precise timestamps only. Listing views may be rounded.",
              ""]
     for tab, s in data["summary"].items():
-        lines += [f"## {tab}", f"{s['measured']}/{s['sample']} with views · {s['scored']} scored · "
+        lines += [f"## {tab}", f"{s['measured']}/{s['sample']} with views · {s['timed']} timed · {s['scored']} scored · "
                   f"{s['outliers']} at 3× or above · median gap (days) {s['median_gap_days'] if s['median_gap_days'] is not None else '—'}",
-                  "", "Video | Views | Multiple | Peer ages | Δ views/h",
-                  "---|---:|---:|---|---:"]
+                  "", "Video | Published (UTC) | Views | Multiple | Peer ages | Δ views/h",
+                  "---|---|---:|---:|---|---:"]
         for r in data["videos"]:
             if r["tab"] != tab:
                 continue
@@ -153,7 +207,10 @@ def report(data):
             age = r["age"] if r.get("matched") else "mixed"
             views = r["views"] if r["views"] is not None else "—"
             growth = r["growth_per_hour"] if r["growth_per_hour"] is not None else "—"
-            lines.append(f"[{title}]({r['url']}) | {views} | {ratio} | {age} | {growth}")
+            date = r["upload_date"] or "—"
+            if r["published"] is None and r["upload_date"]:
+                date += " (day only)"
+            lines.append(f"[{title}]({r['url']}) | {date} | {views} | {ratio} | {age} | {growth}")
         lines.append("")
     lines.extend("- " + html.escape(warning).replace("[", "&#91;").replace("\n", " ") for warning in data["warnings"])
     return "\n".join(lines) + "\n"
@@ -165,8 +222,7 @@ def scan(value, args):
     cid = None
     for tab in args.tabs:
         try:
-            data = extract(url + "/" + tab, "--flat-playlist", "--playlist-end", str(args.limit),
-                           "--extractor-args", "youtubetab:approximate_date")
+            data = extract(url + "/" + tab, "--flat-playlist", "--playlist-end", str(args.limit))
             identity = data.get("channel_id") or ""
             if not re.fullmatch(r"UC[\w-]{22}", identity) or (cid and identity != cid):
                 raise ValueError("Unverified or inconsistent channel ID")
@@ -181,17 +237,7 @@ def scan(value, args):
             enrich(rows, os.environ["YOUTUBE_API_KEY"])
         except (OSError, ValueError, KeyError) as exc:
             warnings.append(f"API enrichment incomplete ({type(exc).__name__}), check key and quota")
-    missing = [r for r in rows if r["views"] is None]
-    for row in missing[:args.fill]:
-        try:
-            info = extract(row["url"], "--skip-download", "--no-playlist")
-            if info.get("id") == row["id"] and info.get("view_count") is not None:
-                row.update(views=info["view_count"], published=info.get("timestamp") or row["published"],
-                           seconds=info.get("duration"), source="yt-dlp video page")
-        except (ValueError, OSError, subprocess.TimeoutExpired):
-            warnings.append(row["id"] + ": missing video page metrics")
-    if any(r["views"] is None for r in rows):
-        warnings.append("Partial view counts. Use --fill N for N missing videos or --api for batched counts.")
+    resolve_dates(rows, args.fill, warnings)
     now = datetime.now(timezone.utc)
     root = args.out / cid
     history = sorted(root.glob("*/snapshot.json"))
@@ -215,7 +261,7 @@ def main():
     parser.add_argument("channels", nargs="+")
     parser.add_argument("--out", type=Path, default=Path("youtube-research"))
     parser.add_argument("--limit", type=int, default=30)
-    parser.add_argument("--fill", type=int, default=0)
+    parser.add_argument("--fill", type=int, default=0, help="Retry up to N missing view counts")
     parser.add_argument("--deep", type=int, default=0)
     parser.add_argument("--lang", default="en")
     parser.add_argument("--api", action="store_true")
