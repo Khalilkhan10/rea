@@ -65,6 +65,14 @@ REA connects your agent to tools for inspecting native binaries, JavaScript and 
 
 Setup registers REA with your agent and installs matching workflow instructions. Native analysis can use an existing Hopper, Ghidra, IDA or Kuna installation; setup can optionally install Hopper with approval. Static JavaScript analysis needs no native analysis engine.
 
+## YouTube channel research
+
+Open this checkout in Codex and ask `$rea-youtube Analyze @YouTube and build a channel blueprint`.
+The [optional research skill](.agents/skills/rea-youtube/SKILL.md) uses Python 3.9+ and yt-dlp to read public YouTube pages. It runs separately from the local binary analysis runtime.
+
+For metrics alone, run `python3 .agents/skills/rea-youtube/research.py '@YouTube' --limit 30 --fill 5`.
+Reports and snapshots stay in `youtube-research/`. Run again to measure changes.
+
 ## Quick start
 
 **[Get started at rea.tools](https://rea.tools/get-started/)** for step-by-step
